@@ -5,7 +5,12 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "test": "node --test tests/server.test.js",
+    "test:rules": "node scripts/test-rules.mjs",
     "preview": "node tests/ui/serve.js",
     "deploy": "firebase deploy"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "5.0.2",
+    "firebase": "12.19.0"
   }
 }
