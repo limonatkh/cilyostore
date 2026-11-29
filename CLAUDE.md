@@ -64,11 +64,12 @@ legacy-local/               النسخة القديمة المحلية (للمر
 ```
 cd functions && npm install && cd ..
 npm test                     # 22 اختبار لقواعد السيرفر
+npm install && npm run test:rules   # 24 اختبار لقواعد الحماية على محاكي Firebase (بدها Java 21، أو نسخة بمجلد .tools)
 npm run preview              # الموقع على http://localhost:4600 بدون Firebase
 python3 tests/ui/walk.py     # جولة كاملة بثلاث مستخدمين (بدها Playwright، والسيرفر التجريبي شغال)
 ```
 
-بعد أي تعديل: شغّل `npm test`، وإذا لمست الواجهة شغّل الجولة.
+بعد أي تعديل: شغّل `npm test`، وإذا لمست الواجهة شغّل الجولة. وإذا لمست `firestore.rules` أو `storage.rules` أو استعلامات الواجهة، شغّل `npm run test:rules` وحدّث `tests/rules.test.js`.
 
 ## الوضع الحالي
 
