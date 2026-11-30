@@ -6,7 +6,7 @@
 //   - عقد الاستوديو (studios.js): مين الأعضاء ونسبة الاستوديو.
 //   - ميثاق المشروع (هون): حصص هاد المشروع بالذات، حسب الأدوار.
 //   - المهام: كل دور إله صاحب مسؤول عنه. المسؤولية مش ملكية؛ الحصة بتنكسب بالتسليم المعتمد.
-const { fail, requiredText, optionalText, cleanId, cleanRepoUrl, cleanLink, uniq } = require('./ctx');
+const { AppError, fail, requiredText, optionalText, cleanId, cleanRepoUrl, cleanLink, uniq } = require('./ctx');
 
 const PROJECT_KINDS = ['game', 'app', 'video'];
 const ROLE_KINDS = ['production', 'service'];
@@ -188,11 +188,16 @@ function makeProjects(ctx, studios, works) {
     return { ok: true };
   }
 
-  // بيشيل مشارك: بيفضّي أدواره، وحصصه المكتسبة بتضل إله.
-  function removeParticipantWrites(tx, pRef, p, roles, targetUid) {
-    const participants = p.participants.filter((u) => u !== targetUid);
+  // نسخة من المشروع بدون مشارك (للحسابات قبل الكتابة)
+  function withoutParticipant(p, targetUid) {
     const charterSignatures = { ...p.charterSignatures };
     delete charterSignatures[targetUid];
+    return { ...p, participants: p.participants.filter((u) => u !== targetUid), charterSignatures };
+  }
+
+  // بيشيل مشارك: بيفضّي أدواره، وحصصه المكتسبة بتضل إله.
+  function removeParticipantWrites(tx, pRef, p, roles, targetUid) {
+    const { participants, charterSignatures } = withoutParticipant(p, targetUid);
     tx.update(pRef, { participants, charterSignatures });
     roles.filter((r) => r.holderUid === targetUid).forEach((r) => tx.update(r.ref, { holderUid: null }));
     syncWorkTeam(tx, p, participants);
@@ -206,9 +211,11 @@ function makeProjects(ctx, studios, works) {
       if (p.participants.length === 1) fail('failed-precondition', 'إنت المشارك الوحيد بالمشروع');
       if (p.leadUid === uid) fail('failed-precondition', 'انقل قيادة المشروع لمشارك ثاني قبل ما تطلع');
       const roles = await readRoles(tx, pRef, p);
+      const settle = await prepareSettle(tx, pRef, withoutParticipant(p, uid), null);
       removeParticipantWrites(tx, pRef, p, roles, uid);
       addLog(tx, pRef, profile.username, 'طلع من المشروع. أدواره فضيت، وحصصه المكتسبة بتضل إله.');
       systemMessage(tx, pRef, `${profile.username} طلع من المشروع.`);
+      settle();
     });
     return { ok: true };
   }
@@ -307,8 +314,59 @@ function makeProjects(ctx, studios, works) {
     return ref;
   }
 
+  // لما مشارك يطلع أو ينشال، الطلبات المفتوحة اللي كانت بتستنى قراره ممكن تكون اكتملت.
+  // بنعيد حسابها على المشاركين اللي ضلّوا: إذا كلهم وافقوا بتنقبل، وإذا ما ضل حدا يقرر عليها بتنلغى.
+  // غير هيك كانت بتضل مفتوحة للأبد (وطلب النشر المفتوح بيوقف النشر وحذف النسخ).
+  // القراءات كلها هون، وبيرجّع دالة الكتابة. pAfter: المشروع بعد ما المشارك طلع.
+  async function prepareSettle(tx, pRef, pAfter, skipId) {
+    const snap = await tx.get(pRef.collection('approvals').where('status', '==', 'open'));
+    const open = snap.docs.filter((d) => d.id !== skipId).map((d) => ({ ref: d.ref, a: d.data() }));
+    // طلب «شيل مشارك» ممكن ينقبل هون كمان، فبنعيد الحساب لحد ما تثبت قائمة المشاركين
+    let pFinal = pAfter;
+    const outcome = new Map();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const { ref, a } of open) {
+        if (outcome.has(ref.id)) continue;
+        const needed = a.required.filter((u) => pFinal.participants.includes(u));
+        const approved = needed.length > 0 && needed.every((u) => a.decisions[u] === 'yes');
+        if (needed.length && !approved) continue;
+        outcome.set(ref.id, approved);
+        const sub = a.payload && a.payload.subjectUid;
+        if (approved && a.kind === 'remove' && pFinal.participants.includes(sub) && pFinal.leadUid !== sub) {
+          pFinal = withoutParticipant(pFinal, sub);
+          changed = true;
+        }
+      }
+    }
+    pFinal = { ...pFinal };
+    const jobs = [];
+    for (const { ref, a } of open) {
+      if (!outcome.has(ref.id)) continue;
+      let approved = outcome.get(ref.id);
+      let effect;
+      try {
+        effect = await closeApproval(tx, pRef, pFinal, ref, a, approved, { settling: true });
+      } catch (e) {
+        // مثلًا طلب نشر على عمل شاله المشرف: بينلغى، وما بيوقف طلوع المشارك
+        if (!(e instanceof AppError)) throw e;
+        approved = false;
+        effect = await closeApproval(tx, pRef, pFinal, ref, a, false, { settling: true });
+      }
+      jobs.push({ ref, a, approved, effect });
+    }
+    return () =>
+      jobs.forEach(({ ref, a, approved, effect }) => {
+        tx.update(ref, { status: approved ? 'approved' : 'cancelled', closedAt: ts() });
+        addLog(tx, pRef, 'Cilyo', approved ? `انقبل لأنه كل المشاركين الباقيين وافقوا: ${a.summary}` : `انلغى لأنه ما ضل حدا يقرر عليه: ${a.summary}`);
+        effect();
+      });
+  }
+
   // بيطبّق نتيجة الموافقة. كل القراءات بتصير قبل أي كتابة.
-  async function closeApproval(tx, pRef, p, aRef, a, approved) {
+  // settling: الطلب بينحسم ضمن prepareSettle، فما بنعيد الحساب من جوّا.
+  async function closeApproval(tx, pRef, p, aRef, a, approved, opts = {}) {
     const pay = a.payload;
     if (a.kind === 'agreement') {
       const gRef = pRef.collection('agreements').doc(a.refId);
@@ -346,8 +404,9 @@ function makeProjects(ctx, studios, works) {
           earnedPoints: round2(role.earnedPoints + points),
           openEarnId: null
         });
-        const earned = { ...p.earned, [pay.subjectUid]: round2((p.earned[pay.subjectUid] || 0) + points) };
-        tx.update(pRef, { earned });
+        // بنحدّث p نفسه، عشان لو انحسم أكثر من طلب بنفس المعاملة، المجموع يتراكم صح
+        p.earned = { ...p.earned, [pay.subjectUid]: round2((p.earned[pay.subjectUid] || 0) + points) };
+        tx.update(pRef, { earned: p.earned });
         tx.set(pRef.collection('earnings').doc(), {
           uid: pay.subjectUid,
           username: p.names[pay.subjectUid],
@@ -362,11 +421,14 @@ function makeProjects(ctx, studios, works) {
     }
     if (a.kind === 'remove') {
       const roles = await readRoles(tx, pRef, p);
+      const removing = approved && p.participants.includes(pay.subjectUid) && p.leadUid !== pay.subjectUid;
+      const settle = removing && !opts.settling ? await prepareSettle(tx, pRef, withoutParticipant(p, pay.subjectUid), aRef.id) : null;
       return () => {
-        if (!approved || !p.participants.includes(pay.subjectUid) || p.leadUid === pay.subjectUid) return;
+        if (!removing) return;
         removeParticipantWrites(tx, pRef, p, roles, pay.subjectUid);
         addLog(tx, pRef, 'Cilyo', `${p.names[pay.subjectUid]} انشال من المشروع. أدواره فضيت، وحصصه المكتسبة بتضل إله.`);
         systemMessage(tx, pRef, `${p.names[pay.subjectUid]} انشال من المشروع بموافقة المشاركين.`);
+        if (settle) settle();
       };
     }
     if (a.kind === 'publish') {
@@ -441,6 +503,9 @@ function makeProjects(ctx, studios, works) {
       let forcedBy = null;
       if (data.force) {
         if (p.decisionRule !== 'lead' || p.leadUid !== uid) fail('permission-denied', 'الحسم لقائد المشروع، ولما الميثاق بيعطيه هالحق بس');
+        // حق الحسم بييجي من الميثاق، فلازم يكون كل المشاركين موقّعين على النسخة اللي بتعطيه هالحق.
+        // غير هيك، القائد بيغيّر القاعدة لـ«القائد بيحسم» وبيحسم قبل ما حدا يوافق.
+        if (!charterOk(p)) fail('failed-precondition', 'الحسم بيشتغل بس لما كل المشاركين يوقّعوا الميثاق اللي بيعطي القائد هالحق');
         if (a.payload.subjectUid === uid) fail('permission-denied', 'ما بتقدر تحسم طلب بيخصك إنت');
         outcome = data.decision === 'yes';
         forcedBy = uid;

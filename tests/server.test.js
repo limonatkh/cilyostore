@@ -459,6 +459,85 @@ test('قاعدة القرار: القائد بيحسم بس لما الميثا�
   await rejects(w2.api.decideApproval(w2.users.imad, { projectId: led.projectId, approvalId: open.id, decision: 'yes', force: true }), 'permission-denied');
 });
 
+test('قاعدة القرار: القائد ما بيقدر يغيّر القاعدة لـ«القائد بيحسم» ويحسم قبل ما الكل يوقّع', async () => {
+  const w = await world('imad', 'sameer', 'lina');
+  const { projectId, roles } = await chartered(w, 'imad', 'sameer');
+  await w.api.inviteToProject(w.users.imad, { projectId, username: 'lina' });
+  await w.api.respondProjectInvite(w.users.lina, { projectId, accept: true });
+  await w.api.signCharter(w.users.lina, { projectId });
+  await w.api.requestRemoval(w.users.imad, { projectId, targetUid: w.users.sameer, reason: 'x' });
+  const open = (await w.list(`projects/${projectId}/approvals`)).find((a) => a.status === 'open');
+
+  // القائد بيغيّر القاعدة: التواقيع بترجع من الأول، والحسم ممنوع لحد ما الكل يوقّع
+  const keep = roles.map((r) => ({ id: r.id, name: r.name, kind: r.kind, holderUid: r.holderUid, weight: r.weight, periods: r.periods }));
+  await w.api.saveCharter(w.users.imad, { projectId, decisionRule: 'lead', roles: keep });
+  await rejects(w.api.decideApproval(w.users.imad, { projectId, approvalId: open.id, decision: 'yes', force: true }), 'failed-precondition');
+  assert.ok((await w.get(`projects/${projectId}`)).participants.includes(w.users.sameer));
+
+  // لما الكل وقّع على القاعدة الجديدة، الحسم بيشتغل
+  await w.api.signCharter(w.users.sameer, { projectId });
+  await w.api.signCharter(w.users.lina, { projectId });
+  assert.equal((await w.api.decideApproval(w.users.imad, { projectId, approvalId: open.id, decision: 'yes', force: true })).status, 'approved');
+  assert.ok(!(await w.get(`projects/${projectId}`)).participants.includes(w.users.sameer));
+});
+
+test('الطلبات المفتوحة: لما مشارك يطلع أو ينشال قبل ما يقرر، ما بتعلق', async () => {
+  const setup = async () => {
+    const w = await world('imad', 'sameer', 'lina');
+    const c = await chartered(w, 'imad', 'sameer');
+    await w.api.inviteToProject(w.users.imad, { projectId: c.projectId, username: 'lina' });
+    await w.api.respondProjectInvite(w.users.lina, { projectId: c.projectId, accept: true });
+    await w.api.signCharter(w.users.lina, { projectId: c.projectId });
+    const openOf = async () => (await w.list(`projects/${c.projectId}/approvals`)).filter((a) => a.status === 'open');
+    return { w, ...c, openOf };
+  };
+
+  // 1) اعتماد تسليم: imad وافق، و lina طلعت قبل ما تقرر ← بينقبل، والدور بينكسب
+  let s = await setup();
+  await s.w.api.requestEarning(s.w.users.sameer, { projectId: s.projectId, roleId: s.roles[1].id });
+  let [open] = await s.openOf();
+  await s.w.api.decideApproval(s.w.users.imad, { projectId: s.projectId, approvalId: open.id, decision: 'yes' });
+  await s.w.api.leaveProject(s.w.users.lina, { projectId: s.projectId });
+  assert.equal((await s.w.get(`projects/${s.projectId}/approvals/${open.id}`)).status, 'approved');
+  assert.equal((await s.w.get(`projects/${s.projectId}`)).earned[s.w.users.sameer], 30);
+  assert.equal((await s.w.get(`projects/${s.projectId}/roles/${s.roles[1].id}`)).openEarnId, null);
+
+  // 2) طلب نشر: sameer وافق، و lina طلعت ← العمل بينتشر، والنشر ما بيضل مسكّر
+  s = await setup();
+  const { trialId } = await s.w.api.addTrial(s.w.users.imad, { projectId: s.projectId, uploadId: s.w.upload(s.w.users.imad) });
+  await s.w.api.requestPublish(s.w.users.imad, { projectId: s.projectId, trialId, title: 'لعبة' });
+  [open] = await s.openOf();
+  await s.w.api.decideApproval(s.w.users.sameer, { projectId: s.projectId, approvalId: open.id, decision: 'yes' });
+  await s.w.api.leaveProject(s.w.users.lina, { projectId: s.projectId });
+  let p = await s.w.get(`projects/${s.projectId}`);
+  assert.equal(p.openPublishId, null);
+  assert.ok(p.workId);
+  assert.deepEqual((await s.w.get(`works/${p.workId}`)).teamUids, [s.w.users.imad, s.w.users.sameer]);
+
+  // 3) اتفاق بيستنى موافقة sameer بس، و sameer طلع ← بينلغى، وما بيضل معلّق
+  s = await setup();
+  await s.w.api.proposeAgreement(s.w.users.imad, { projectId: s.projectId, title: 'حدث القفز', fromRoleId: s.roles[0].id, toRoleId: s.roles[1].id });
+  [open] = await s.openOf();
+  assert.deepEqual(open.required, [s.w.users.sameer]);
+  await s.w.api.leaveProject(s.w.users.sameer, { projectId: s.projectId });
+  assert.equal((await s.w.get(`projects/${s.projectId}/approvals/${open.id}`)).status, 'cancelled');
+  assert.equal((await s.openOf()).length, 0);
+
+  // 4) شيل مشارك بالموافقة: طلب النشر اللي كان بيستناه بيكمل كمان
+  s = await setup();
+  const t = await s.w.api.addTrial(s.w.users.imad, { projectId: s.projectId, uploadId: s.w.upload(s.w.users.imad) });
+  await s.w.api.requestPublish(s.w.users.imad, { projectId: s.projectId, trialId: t.trialId, title: 'لعبة' });
+  await s.w.api.decideApproval(s.w.users.lina, { projectId: s.projectId, approvalId: (await s.openOf())[0].id, decision: 'yes' });
+  await s.w.api.requestRemoval(s.w.users.lina, { projectId: s.projectId, targetUid: s.w.users.sameer, reason: 'ما بيرد' });
+  const removal = (await s.openOf()).find((a) => a.kind === 'remove');
+  await s.w.api.decideApproval(s.w.users.imad, { projectId: s.projectId, approvalId: removal.id, decision: 'yes' });
+  p = await s.w.get(`projects/${s.projectId}`);
+  assert.deepEqual(p.participants, [s.w.users.imad, s.w.users.lina]);
+  assert.equal(p.openPublishId, null);
+  assert.ok(p.workId);
+  assert.equal((await s.openOf()).length, 0);
+});
+
 test('سحب دور وشيل مشارك: بموافقة الباقين، والمكتسب بيضل لصاحبه', async () => {
   const w = await world('imad', 'sameer', 'lina');
   const { projectId, roles } = await chartered(w, 'imad', 'sameer');

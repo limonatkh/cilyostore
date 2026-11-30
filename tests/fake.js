@@ -182,7 +182,8 @@ class FakeFirestore {
       const tx = {
         get: async (ref) => {
           if (ops.length) throw new Error('Firestore transactions require all reads to be executed before all writes.');
-          if (!(ref instanceof DocRef)) throw new Error('tx.get supports documents only');
+          // زي Firestore: مستند أو استعلام
+          if (!(ref instanceof DocRef) && !(ref instanceof Query)) throw new Error('tx.get supports documents and queries only');
           return ref.get();
         },
         set: (ref, data) => (ops.push({ type: 'set', ref, data }), tx),
